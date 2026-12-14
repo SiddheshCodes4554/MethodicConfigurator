@@ -2307,15 +2307,18 @@ class ParameterEditorWindow(BaseWindow):  # pylint: disable=too-many-instance-at
                 return None
             # The rebuild renames the old port's rows, so capture its protocol before mutating the model.
             old_serial = self._confirm_old_serial_protocol(change)
+            if before_apply is not None:
+                # The request must check for other active workflows without blocking itself.
+                self._connection_change_prompt_active = was_prompting
+                before_apply()
+                self._connection_change_prompt_active = True
+            if not self.parameter_editor.update_vehicle_components(components):
+                return False
+            self._rebuild_step_and_report_new_messages()
+            self._restore_old_serial_protocol(old_serial)
+            return True
         finally:
             self._connection_change_prompt_active = was_prompting
-        if before_apply is not None:
-            before_apply()
-        if not self.parameter_editor.update_vehicle_components(components):
-            return False
-        self._rebuild_step_and_report_new_messages()
-        self._restore_old_serial_protocol(old_serial)
-        return True
 
     def _confirm_connection_change(self, change: ConnectionChange) -> bool:
         """Ask before a connection change renames parameters; False cancels the change."""

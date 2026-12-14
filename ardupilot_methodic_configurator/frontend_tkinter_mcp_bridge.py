@@ -281,8 +281,8 @@ class TkMcpBridge:  # pylint: disable=too-many-instance-attributes
             if (policy.requires_editor_session or live_read) and (
                 result.get("ok") or window.parameter_editor.current_file == context.expected_step
             ):
-                if not file_operation:
-                    self._refresh_table(window, context.session_id, commit_edit=live_read)
+                if not file_operation and not live_read:
+                    self._refresh_table(window, context.session_id, commit_edit=False)
                 logging.info("MCP %s completed for step %r with ok=%s", request.tool, context.expected_step, result.get("ok"))
         return {**result, "editor_session_id": context.session_id}
 
@@ -317,6 +317,10 @@ class TkMcpBridge:  # pylint: disable=too-many-instance-attributes
         except McpRequestError as exc:
             logging.info("MCP %s failed for step %r: %s", request.tool, context.expected_step, exc.result["code"])
             raise
+        finally:
+            # Even an interrupted batch can have reconciled some controller replies.
+            if context.live_read and self._window is window and self._editor_session_id == context.session_id:
+                self._refresh_table(window, context.session_id, commit_edit=True)
         return result
 
     def _refresh_table(self, window: "ParameterEditorWindow", session_id: str | None, *, commit_edit: bool) -> None:

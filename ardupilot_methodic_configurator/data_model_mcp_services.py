@@ -13,7 +13,7 @@ import re
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import asdict
 from fnmatch import fnmatchcase
-from itertools import islice
+from itertools import groupby, islice
 from math import isfinite
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -96,6 +96,20 @@ def expand(names: list[str], available: Iterable[str], limit: int) -> list[str]:
         else:
             found[normalized(pattern)] = None
     return bounded(found, limit)
+
+
+def _component_edit_error(exc: ComponentEditError) -> McpRequestError:
+    code, message = {
+        ComponentEditProblem.UNKNOWN_FIELD: (McpErrorCode.COMPONENT_PATH_NOT_FOUND, "Unknown component field."),
+        ComponentEditProblem.READ_ONLY_FIELD: (
+            McpErrorCode.PARAMETER_NOT_EDITABLE,
+            "Field is supplied by the controller or another field.",
+        ),
+        ComponentEditProblem.INVALID_NUMBER: (McpErrorCode.INVALID_VALUE, "A valid number is required."),
+        ComponentEditProblem.INVALID_CONFIGURATION: (McpErrorCode.INVALID_VALUE, "Component validation failed."),
+    }[exc.problem]
+    details = {"path": exc.path} if exc.path else {"errors": exc.errors}
+    return McpRequestError(code, message, **details)
 
 
 class AmcMcpServices:  # pylint: disable=too-many-public-methods
@@ -188,13 +202,33 @@ class AmcMcpServices:  # pylint: disable=too-many-public-methods
         }
 
     def amc_get_param_info(self, name: str) -> Result:
-        """Read offline enum choices, bitmask, default, limits and units from the loaded project's firmware metadata."""
+        """Read local parameter metadata. Use SERIAL_PROTOCOL to list the documented per-port protocol parameters."""
         name = normalized(name)
+        if name == "SERIAL_PROTOCOL":
+            ports = {
+                port: {
+                    **(self._doc(port) or {}),
+                    "in_fc_cache": port in self.editor.fc_parameters,
+                }
+                for port in sorted(self.editor.documented_parameter_names())
+                if re.fullmatch(r"SERIAL\d+_PROTOCOL", port)
+            }
+            if ports:
+                return {"ok": True, "name": name, "parameters": ports}
         doc = self._doc(name)
         default = self.editor.get_parameter_default(name)
         if doc is None and default is None:
             raise McpRequestError(McpErrorCode.PARAMETER_NOT_FOUND, "No local metadata for this parameter.", name=name)
         return {"ok": True, "name": name, **(doc or {"default_value": default})}
+
+    def amc_get_firmware_defaults(self, names: list[str] | None = None, offset: int = 0, limit: PageLimit = 50) -> Result:
+        """Read the project's loaded 00_default.param values by name, wildcard, or page."""
+        available = self.editor.parameter_default_names()
+        requested = expand(names, available, 200) if names is not None else sorted(available)
+        result = self._page(
+            ({"name": name, "value": self.editor.get_parameter_default(name)} for name in requested), offset, limit
+        )
+        return {**result, "source": "00_default.param", "available": bool(available)}
 
     def amc_search_parameters(self, query: str, limit: PageLimit = 50) -> Result:
         """Find parameters by name or documented human-readable name."""
@@ -249,10 +283,15 @@ class AmcMcpServices:  # pylint: disable=too-many-public-methods
             "differs_from_fc": p.is_different_from_fc if p.has_fc_value else None,
         }
 
-    def _info(self, p: ArduPilotParameter, docs: bool) -> Result:
+    def _info(self, p: ArduPilotParameter, docs: bool, *, upload_names: set[str] | None = None) -> Result:
         ed = self.editor
         choices = p.choices_dict or {}
-        selected = ed.upload_selection.get(p.name, p, ed.is_fc_connected)
+        # Mutation responses precede the table refresh, so newly added rows have no widgets yet.
+        selected = (
+            p.name in upload_names
+            if upload_names is not None
+            else (self.gui_complexity == "simple" or ed.upload_selection.get(p.name, p, ed.is_fc_connected))
+        )
         reboot = bool(ed.get_parameter_metadata(p.name).get("RebootRequired"))
         result = {
             key: getattr(p, key)
@@ -286,7 +325,10 @@ class AmcMcpServices:  # pylint: disable=too-many-public-methods
             bitmask=p.bitmask_dict,
             reboot_required=reboot,
             warnings=[
-                i["message"] for i in parameter_issues(p, connected=ed.is_fc_connected, selected=selected, reboot=reboot)
+                i["message"]
+                for i in parameter_issues(
+                    p, absent_from_fc=ed.is_parameter_confirmed_absent_from_fc(p.name), selected=selected, reboot=reboot
+                )
             ],
         )
         if docs:
@@ -303,10 +345,11 @@ class AmcMcpServices:  # pylint: disable=too-many-public-methods
         """Read staged values, reasons and selection. Compare to cached FC values, which may be stale."""
         params = self.editor.current_step_parameters
         selected = expand(names, params, 200) if names is not None else params
+        upload_names = set(self.upload_names())
         return {
             "ok": True,
             "parameters": [
-                self._info(params[name], include_docs)
+                self._info(params[name], include_docs, upload_names=upload_names)
                 for name in selected
                 if name in params
                 and (not only_dirty or params[name].is_dirty)
@@ -619,22 +662,40 @@ class AmcMcpServices:  # pylint: disable=too-many-public-methods
 
     def amc_validate_current_step(self, expected_step: str | None = None) -> Result:
         """Check values, upload choices and traceability for the current step."""
-        ed = self.editor
         if expected_step is not None:
             self.check_step(expected_step)
-        selected_names = set(self.upload_names())
+        return self.amc_validate_step(self.editor.current_file)
+
+    def amc_validate_step(self, step: str) -> Result:
+        """Validate any project step by filename without navigating. Use staged values for the active step."""
+        if step not in self.editor.parameter_files():
+            raise McpRequestError(McpErrorCode.STEP_NOT_FOUND, "The project has no such step.", step=step)
+        issues = self._step_issues(step, {p.name: p for p in self._audit_parameters(step)})
+        return {
+            "ok": True,
+            "step": step,
+            "issues": issues,
+            "summary": {
+                "errors": sum(i["severity"] == "error" for i in issues),
+                "warnings": sum(i["severity"] == "warning" for i in issues),
+            },
+        }
+
+    def _step_issues(self, step: str, params: dict[str, ArduPilotParameter]) -> list[dict[str, str]]:
+        ed = self.editor
+        selected_names = set(self.upload_names()) if step == ed.current_file else params.keys()
         issues = [
             issue
-            for n, p in ed.current_step_parameters.items()
+            for n, p in params.items()
             for issue in parameter_issues(
                 p,
-                connected=ed.is_fc_connected,
+                absent_from_fc=ed.is_parameter_confirmed_absent_from_fc(n),
                 selected=n in selected_names,
                 reboot=bool(ed.get_parameter_metadata(n).get("RebootRequired")),
             )
         ]
-        for name, derived in ed.expected_derived_values().items():
-            row = ed.current_step_parameters.get(name)
+        for name, derived in ed.expected_derived_values(step).items():
+            row = params.get(name)
             if row and not is_within_tolerance(row.get_new_value(), derived.value):
                 issues.append(
                     {
@@ -645,21 +706,14 @@ class AmcMcpServices:  # pylint: disable=too-many-public-methods
                     }
                 )
         self._add_missing_parameter_suggestions(issues)
-        component = ed.get_current_component()
-        if component and component in ed.get_vehicle_components():
+        component = ed.get_step_component(step)
+        components = ed.get_vehicle_components() if component else {}
+        if component and component in components:
             snapshot = ed.component_edit_snapshot()
-            fields = component_leaves({component: ed.get_vehicle_components()[component]})
+            fields = component_leaves({component: components[component]})
             _, errors = snapshot.validate_all_data({path: str(value) for path, value in fields.items()})
             issues.extend({"severity": "error", "code": "COMPONENT_DATA_INVALID", "message": message} for message in errors)
-        return {
-            "ok": True,
-            "step": ed.current_file,
-            "issues": issues,
-            "summary": {
-                "errors": sum(i["severity"] == "error" for i in issues),
-                "warnings": sum(i["severity"] == "warning" for i in issues),
-            },
-        }
+        return issues
 
     def amc_get_vehicle_components(self, component: str | None = None) -> Result:
         """Read the hardware configuration used to compute derived parameters."""
@@ -686,18 +740,12 @@ class AmcMcpServices:  # pylint: disable=too-many-public-methods
             from_step is not None and to_step is not None and from_step > to_step
         ):
             raise McpRequestError(McpErrorCode.INVALID_VALUE, "Use an ascending step range between 0 and 99.")
+        unbounded = from_step is None and to_step is None
+        start, end = from_step or 0, to_step if to_step is not None else 99
         for step in self.editor.parameter_files():
             number = self._step_number(step)
-            if from_step is None and to_step is None:
+            if unbounded or (number is not None and start <= number <= end):
                 yield step
-                continue
-            if number is None:
-                continue
-            if from_step is not None and number < from_step:
-                continue
-            if to_step is not None and number > to_step:
-                continue
-            yield step
 
     def _audit_parameters(self, step: str) -> Iterator[ArduPilotParameter]:
         ed = self.editor
@@ -731,58 +779,59 @@ class AmcMcpServices:  # pylint: disable=too-many-public-methods
             "parameters": page[:limit],
         }
 
-    def amc_get_steps(
-        self, from_step: int | None = None, to_step: int | None = None, offset: int = 0, limit: PageLimit = 50
+    # These arguments are published individually in the MCP tool schema.
+    def amc_get_steps(  # pylint: disable=too-many-arguments
+        self,
+        from_step: int | None = None,
+        to_step: int | None = None,
+        offset: int = 0,
+        limit: PageLimit = 50,
+        *,
+        only_issues: bool = False,
+        only_different_from_fc: bool = False,
     ) -> Result:
         """
         Audit inclusive step numbers, paged by parameter (empty steps count once). Compare to cached FC values.
 
-        The active step includes staged edits and full validation. Other steps use saved values and parameter checks.
+        The active step uses staged edits; other steps use saved values. Filters apply before pagination.
+        Unknown controller values are excluded from differences. Parameter counts cover the full step.
         """
-        ed = self.editor
 
         def rows() -> Iterator[Result]:
             for step in self._audit_steps(from_step, to_step):
-                empty = True
-                for param in self._audit_parameters(step):
-                    empty = False
-                    yield {"step": step, "param": param}
-                if empty:
-                    yield {"step": step, "param": None}
+                params = {p.name: p for p in self._audit_parameters(step)}
+                issues = self._step_issues(step, params)
+                issue_names = {issue.get("parameter") for issue in issues}
+                matches = [
+                    param
+                    for param in params.values()
+                    if (not only_issues or param.name in issue_names)
+                    and (not only_different_from_fc or param.is_different_from_fc)
+                ]
+                include_step_row = not only_different_from_fc and (None in issue_names if only_issues else not params)
+                row = {"step": step, "parameter_count": len(params), "issues": issues}
+                for param in matches:
+                    yield {**row, "param": param}
+                if not matches and include_step_row:
+                    yield {**row, "param": None}
 
         result = self._page(rows(), offset, limit)
-        steps: dict[str, Result] = {}
-        for row in result.pop("parameters"):
-            step, param = row["step"], row["param"]
-            active = step == ed.current_file
-            if step not in steps:
-                steps[step] = {
+        steps = []
+        for step, step_rows in groupby(result.pop("parameters"), key=lambda row: row["step"]):
+            page = list(step_rows)
+            parameters = [self._audit_fields(row["param"]) for row in page if row["param"] is not None]
+            names = {param["name"] for param in parameters}
+            steps.append(
+                {
                     "step": step,
                     "step_number": self._step_number(step),
-                    "current": active,
-                    "parameters": [],
-                    "issues": [],
+                    "current": step == self.editor.current_file,
+                    "parameter_count": page[0]["parameter_count"],
+                    "parameters": parameters,
+                    "issues": [i for i in page[0]["issues"] if "parameter" not in i or i["parameter"] in names],
                 }
-            if param is not None:
-                steps[step]["parameters"].append(self._audit_fields(param))
-                if not active:
-                    steps[step]["issues"].extend(
-                        parameter_issues(
-                            param,
-                            connected=ed.is_fc_connected,
-                            selected=True,
-                            reboot=bool(ed.get_parameter_metadata(param.name).get("RebootRequired")),
-                        )
-                    )
-        if ed.current_file in steps:
-            current = steps[ed.current_file]
-            names = {p["name"] for p in current["parameters"]}
-            current["issues"] = [
-                issue
-                for issue in self.amc_validate_current_step()["issues"]
-                if "parameter" not in issue or issue["parameter"] in names
-            ]
-        return {**result, "steps": list(steps.values())}
+            )
+        return {**result, "steps": steps}
 
     def amc_get_step_diffs(
         self,
@@ -838,10 +887,9 @@ class AmcMcpServices:  # pylint: disable=too-many-public-methods
         current = files.index(ed.current_file) if ed.current_file in files else -1
         steps = []
         for index, step in enumerate(files):
-            params = ed.get_parameters_as_par_dict() if step == ed.current_file else ed.get_step_file_parameters(step)
-            different = [
-                n for n, p in params.items() if n in ed.fc_parameters and not is_within_tolerance(p.value, ed.fc_parameters[n])
-            ]
+            params = list(self._audit_parameters(step))
+            different = [p.name for p in params if p.is_different_from_fc]
+            absent = sum(ed.is_parameter_confirmed_absent_from_fc(p.name) for p in params)
             definition = ed.get_configuration_step_definition(step)
             mandatory = definition.get("mandatory_text", "")
             steps.append(
@@ -856,7 +904,10 @@ class AmcMcpServices:  # pylint: disable=too-many-public-methods
                     "plugin": ed.get_plugin(step),
                     "parameter_count": len(params),
                     "different_from_fc_count": len(different) if ed.is_fc_connected else None,
-                    "missing_on_fc_count": len(params.keys() - ed.fc_parameters.keys()) if ed.is_fc_connected else None,
+                    "missing_on_fc_count": absent if ed.is_fc_connected else None,
+                    "unknown_fc_value_count": (
+                        sum(not p.has_fc_value for p in params) - absent if ed.is_fc_connected else None
+                    ),
                     "different_from_fc": different[:20],
                     "status": "current" if index == current else "before_current" if index < current else "after_current",
                 }
@@ -902,23 +953,12 @@ class AmcMcpServices:  # pylint: disable=too-many-public-methods
     ) -> Result:
         """Update hardware fields after validation and confirmation in AMC. Components drive derived parameters."""
         self.check_step(expected_step)
-        ed = self.editor
         try:
-            proposal = ed.component_edit_snapshot().prepare_component_edits(
+            proposal = self.editor.component_edit_snapshot().prepare_component_edits(
                 (tuple(change.path), change.value) for change in bounded(changes, 30)
             )
         except ComponentEditError as exc:
-            code, message = {
-                ComponentEditProblem.UNKNOWN_FIELD: (McpErrorCode.COMPONENT_PATH_NOT_FOUND, "Unknown component field."),
-                ComponentEditProblem.READ_ONLY_FIELD: (
-                    McpErrorCode.PARAMETER_NOT_EDITABLE,
-                    "Field is supplied by the controller or another field.",
-                ),
-                ComponentEditProblem.INVALID_NUMBER: (McpErrorCode.INVALID_VALUE, "A valid number is required."),
-                ComponentEditProblem.INVALID_CONFIGURATION: (McpErrorCode.INVALID_VALUE, "Component validation failed."),
-            }[exc.problem]
-            details = {"path": exc.path} if exc.path else {"errors": exc.errors}
-            raise McpRequestError(code, message, **details) from exc
+            raise _component_edit_error(exc) from exc
         changed = [asdict(change) for change in proposal.changes]
         question = (
             _("Apply these changes in step {step} and save all pending component edits to vehicle_components.json now?")
@@ -932,7 +972,7 @@ class AmcMcpServices:  # pylint: disable=too-many-public-methods
         ]
         self.confirm("component_edit", "\n\n".join([question.format(step=expected_step), *lines]))
         self.check_step(expected_step)
-        before = {n: p.get_new_value() for n, p in ed.current_step_parameters.items() if p.is_derived}
+        before = {n: p.get_new_value() for n, p in self.editor.current_step_parameters.items() if p.is_derived}
         if self.apply_components(proposal.components) is None:
             raise McpRequestError(McpErrorCode.USER_DECLINED, "The connection change was cancelled in AMC.")
         result = {
@@ -940,31 +980,12 @@ class AmcMcpServices:  # pylint: disable=too-many-public-methods
             "changes": changed,
             "derived_parameters": {
                 n: p.get_new_value()
-                for n, p in ed.current_step_parameters.items()
+                for n, p in self.editor.current_step_parameters.items()
                 if p.is_derived and before.get(n) != p.get_new_value()
             },
         }
         if save:
-            error_occurred, message = ed.save_vehicle_components()
+            error_occurred, message = self.editor.save_vehicle_components()
             result.update(ok=not error_occurred, message=message)
-        result["has_unsaved_changes"] = ed.has_unsaved_component_changes()
+        result["has_unsaved_changes"] = self.editor.has_unsaved_component_changes()
         return result
-
-    def navigation_target(self, target: str, step: str | None, include_optional: bool) -> str:
-        ed = self.editor
-        files = ed.parameter_files()
-        if target == "step":
-            if step not in files or step is None:
-                raise McpRequestError(McpErrorCode.STEP_NOT_FOUND, "Unknown configuration step.")
-            return step
-        if include_optional:
-            index = files.index(ed.current_file) + (1 if target == "next" else -1)
-            destination = files[index] if 0 <= index < len(files) else None
-        else:
-            adjacent = ed.get_next_non_optional_file if target == "next" else ed.get_previous_non_optional_file
-            destination = adjacent(ed.current_file, self.gui_complexity)
-        if destination is None:
-            raise McpRequestError(
-                McpErrorCode.AT_LAST_STEP if target == "next" else McpErrorCode.STEP_NOT_FOUND, "There is no adjacent step."
-            )
-        return destination

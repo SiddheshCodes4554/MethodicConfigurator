@@ -30,7 +30,7 @@ from ardupilot_methodic_configurator.data_model_vehicle_components_validation im
 from ardupilot_methodic_configurator.frontend_tkinter_component_editor import ComponentEditorWindow
 from ardupilot_methodic_configurator.frontend_tkinter_pair_tuple_combobox import PairTupleCombobox
 
-# pylint: disable=protected-access,redefined-outer-name,too-many-lines
+# pylint: disable=protected-access,redefined-outer-name
 
 
 @pytest.fixture

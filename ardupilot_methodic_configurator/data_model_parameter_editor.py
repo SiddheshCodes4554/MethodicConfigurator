@@ -382,6 +382,10 @@ class ParameterEditor:  # pylint: disable=too-many-public-methods, too-many-inst
         """Return True when the FC now provides a value for a parameter previously reported absent."""
         return not self._parameters_absent_from_firmware.isdisjoint(self.fc_parameters)
 
+    def is_parameter_confirmed_absent_from_fc(self, name: str) -> bool:
+        """Check for an explicit absence reply from the current controller."""
+        return self.is_fc_link_connected and name in self._parameters_absent_from_firmware and name not in self.fc_parameters
+
     def rebuild_current_step_parameters(
         self, absent_names: Iterable[str] = ()
     ) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
@@ -1826,14 +1830,13 @@ class ParameterEditor:  # pylint: disable=too-many-public-methods, too-many-inst
             par = self._local_filesystem.file_parameters[step].get(name)
             if par is not None:
                 reason = par.comment or ""
+                override = (forced or derived) and reason.startswith(MANUAL_OVERRIDE_PREFIX)
                 rows.append(
                     {
                         "step": step,
                         "value": par.value,
-                        "change_reason": reason.removeprefix(MANUAL_OVERRIDE_PREFIX).lstrip()
-                        if reason.startswith(MANUAL_OVERRIDE_PREFIX)
-                        else reason,
-                        "manual_override": reason.startswith(MANUAL_OVERRIDE_PREFIX),
+                        "change_reason": reason.removeprefix(MANUAL_OVERRIDE_PREFIX).lstrip(" ") if override else reason,
+                        "manual_override": override,
                         "is_current_step": step == self.current_file,
                         "forced": forced,
                         "derived": derived,
@@ -2952,6 +2955,10 @@ class ParameterEditor:  # pylint: disable=too-many-public-methods, too-many-inst
         default = self._local_filesystem.param_default_dict.get(name)
         return default.value if default is not None else None
 
+    def parameter_default_names(self) -> list[str]:
+        """List names in the project's loaded firmware defaults."""
+        return list(self._local_filesystem.param_default_dict)
+
     def get_phase_for_step(self, filename: str) -> str | None:
         if not filename[:2].isdigit():
             return None
@@ -3173,20 +3180,25 @@ class ParameterEditor:  # pylint: disable=too-many-public-methods, too-many-inst
 
     def get_current_component(self) -> str | None:
         """Get the component name associated with the current configuration step, or None."""
-        return self._local_filesystem.get_component(self.current_file)
+        return self.get_step_component(self.current_file)
+
+    def get_step_component(self, step: str) -> str | None:
+        """Get the component associated with a configuration step."""
+        return self._local_filesystem.get_component(step)
 
     def _has_component_unsaved_changes(self) -> bool:
         """Return True if the in-memory component data differs from what was last saved to disk."""
         return self._local_filesystem.vehicle_components_fs.has_unsaved_changes("Components")
 
-    def expected_derived_values(self) -> ParDict:
-        """Evaluate the current component-derived values without changing staged edits."""
+    def expected_derived_values(self, step: str | None = None) -> ParDict:
+        """Evaluate component-derived values without changing staged edits."""
+        step = self.current_file if step is None else step
         variables = self._config_step_processor.variables.copy()
         if self.fc_parameters:
             variables["fc_parameters"] = self.fc_parameters
         values, _errors = self._local_filesystem.evaluate_step_parameters(
-            self.current_file,
-            self.get_configuration_step_definition(),
+            step,
+            self.get_configuration_step_definition(step),
             "derived",
             variables,
             ignore_fc_derived_param_warnings=True,

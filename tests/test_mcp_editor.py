@@ -51,7 +51,7 @@ from ardupilot_methodic_configurator.data_model_parameter_editor import Connecti
 from ardupilot_methodic_configurator.frontend_tkinter_mcp_bridge import Request, TkMcpBridge
 from ardupilot_methodic_configurator.frontend_tkinter_navigation_lock import NavigationLock
 from ardupilot_methodic_configurator.frontend_tkinter_parameter_editor import ParameterEditorWindow
-from ardupilot_methodic_configurator.frontend_tkinter_step_navigation import StepNavigation
+from ardupilot_methodic_configurator.frontend_tkinter_step_navigation import StepChange, StepNavigation
 from ardupilot_methodic_configurator.log_analysis.backend_log_analysis import analyze_log_data
 from ardupilot_methodic_configurator.log_analysis.data_model_log_report_json import build_log_analysis_report
 
@@ -138,9 +138,91 @@ def test_auditor_can_page_undocumented_diffs_without_navigating(
     assert services.amc_get_steps(8, 8, offset=1)["steps"][0]["parameters"] == step["parameters"][1:]
     assert step["step"] == saved
     assert step["parameters"][1]["differs_from_fc"] is None
-    assert {"MISSING_CHANGE_REASON", "NEW_VALUE_OUT_OF_RANGE", "NOT_ON_FC"} <= {i["code"] for i in step["issues"]}
+    assert {"MISSING_CHANGE_REASON", "NEW_VALUE_OUT_OF_RANGE"} <= {i["code"] for i in step["issues"]}
+    assert all(i["code"] != "NOT_ON_FC" for i in step["issues"])
     assert services.editor.current_file == STEP
     assert services.editor.current_step_parameters["EXAMPLE"].get_new_value() == 2
+
+
+def test_auditor_can_filter_and_validate_saved_steps_without_changing_the_editor(
+    services: AmcMcpOperations, project_files: LocalFilesystem
+) -> None:
+    """GIVEN a paged audit WHEN filtering saved rows THEN step totals and validation still agree."""
+    saved = "12_motor.param"
+    project_files.configuration_steps[saved] = {
+        "derived_parameters": {"EXAMPLE": {"New Value": "3", "Change Reason": "Derived for this project"}}
+    }
+    project_files.file_parameters[saved] = ParDict({"QUIET": Par(1), "EXAMPLE": Par(2, "Saved"), "UNKNOWN": Par(4)})
+
+    overview = {row["step"]: row for row in services.amc_get_project_overview()["steps"]}
+    first_page = services.amc_get_steps(12, 12, limit=1)
+    second_page = services.amc_get_steps(12, 12, offset=first_page["next_offset"], limit=1)
+    issues_page = services.amc_get_steps(12, 12, limit=1, only_issues=True)
+    differences = services.amc_get_steps(12, 12, only_different_from_fc=True)
+    validation = services.amc_validate_step(saved)
+
+    assert overview[saved]["parameter_count"] == first_page["steps"][0]["parameter_count"] == 3
+    assert second_page["steps"][0]["parameter_count"] == 3
+    assert overview[saved]["missing_on_fc_count"] == 0
+    assert overview[saved]["unknown_fc_value_count"] == 2
+    assert issues_page["next_offset"] is None
+    assert [row["name"] for row in issues_page["steps"][0]["parameters"]] == ["EXAMPLE"]
+    assert differences["steps"] == issues_page["steps"]
+    assert [issue["code"] for issue in validation["issues"]] == ["DERIVED_MISMATCH"]
+    assert services.editor.current_file == STEP
+
+
+def test_audit_distinguishes_presets_enum_errors_and_existing_controller_values(
+    services: AmcMcpOperations, project_files: LocalFilesystem
+) -> None:
+    """GIVEN mixed choice metadata WHEN auditing THEN only an invalid enum emits a choice warning."""
+    step = "10_battery.param"
+    project_files.file_parameters[step] = ParDict(
+        {"MOT_SPIN_ARM": Par(0.02), "BATT_VOLT_PIN": Par(10), "ACTUAL_ENUM": Par(3), "EXAMPLE": Par(8)}
+    )
+    project_files.doc_dict.update(
+        {
+            "MOT_SPIN_ARM": {"values": {"0.0": "Low", "0.1": "Default"}},
+            "BATT_VOLT_PIN": {"values": {"13": "Pixhawk2 PM2"}},
+            "ACTUAL_ENUM": {"values": {"0": "Off", "1": "On"}},
+        }
+    )
+    services.editor.fc_parameters["EXAMPLE"] = 8
+    services.editor.rebuild_current_step_parameters({"ACTUAL_ENUM"})
+
+    issues = services.amc_validate_step(step)["issues"]
+
+    assert {(i["parameter"], i["code"]) for i in issues} == {
+        ("ACTUAL_ENUM", "VALUE_NOT_IN_CHOICES"),
+        ("ACTUAL_ENUM", "NOT_ON_FC"),
+        ("EXAMPLE", "FC_VALUE_OUT_OF_RANGE"),
+    }
+
+
+def test_clients_can_discover_serial_ports_and_page_firmware_defaults(
+    services: AmcMcpOperations, project_files: LocalFilesystem
+) -> None:
+    """GIVEN per-port metadata and firmware defaults WHEN queried THEN each port retains its documented choices."""
+    project_files.doc_dict.update(
+        {
+            "SERIAL0_PROTOCOL": {"values": {"1": "MAVLink1", "2": "MAVLink2"}},
+            "SERIAL1_PROTOCOL": {"values": {"1": "MAVLink1", "2": "MAVLink2", "5": "GPS"}},
+        }
+    )
+    project_files.param_default_dict = ParDict({"SERIAL0_PROTOCOL": Par(2), "SERIAL1_PROTOCOL": Par(2)})
+    services.editor.fc_parameters["SERIAL1_PROTOCOL"] = 5
+
+    ports = services.amc_get_param_info("serial_protocol")["parameters"]
+    first = services.amc_get_firmware_defaults(["SERIAL*_PROTOCOL"], limit=1)
+    second = services.amc_get_firmware_defaults(offset=first["next_offset"])
+
+    assert "5" not in ports["SERIAL0_PROTOCOL"]["choices"]
+    assert ports["SERIAL1_PROTOCOL"]["choices"]["5"] == "GPS"
+    assert ports["SERIAL1_PROTOCOL"]["in_fc_cache"]
+    assert first["parameters"] == [{"name": "SERIAL0_PROTOCOL", "value": 2}]
+    assert second["parameters"] == [{"name": "SERIAL1_PROTOCOL", "value": 2}]
+    assert second["next_offset"] is None
+    assert services.amc_get_firmware_defaults(["MISSING"])["parameters"] == [{"name": "MISSING", "value": None}]
 
 
 def test_auditor_can_check_metadata_and_preview_only_selected_changes(services: AmcMcpOperations) -> None:
@@ -378,6 +460,9 @@ def test_simple_mode_validation_checks_effective_upload_selection(
     codes = {issue["code"] for issue in issues if issue["parameter"] == "EXAMPLE"}
     assert "REBOOT_REQUIRED" in codes
     assert "NOT_SELECTED_FOR_UPLOAD" not in codes
+    row = services.amc_get_current_step()["parameters"][0]
+    assert row["upload_selected"]
+    assert not any("unselected" in warning for warning in row["warnings"])
 
 
 def test_download_cannot_escape_through_a_symlink(tmp_path: Path) -> None:
@@ -456,7 +541,13 @@ def test_clients_can_discover_page_bounds_and_receive_structured_limit_errors(se
                 for tool in tools.tools
                 if "limit" in (properties := tool.input_schema["properties"])
             }
-            assert set(limits) == {"amc_get_steps", "amc_get_step_diffs", "amc_get_upload_preview", "amc_search_parameters"}
+            assert set(limits) == {
+                "amc_get_firmware_defaults",
+                "amc_get_steps",
+                "amc_get_step_diffs",
+                "amc_get_upload_preview",
+                "amc_search_parameters",
+            }
             for name, schema in limits.items():
                 assert schema["minimum"] == 1
                 assert schema["maximum"] == 200
@@ -480,10 +571,12 @@ def test_sdk_reports_no_active_editor_and_exposes_structured_errors() -> None:
                 "amc_get_steps",
                 "amc_get_step_diffs",
                 "amc_get_param_info",
+                "amc_get_firmware_defaults",
                 "amc_get_upload_preview",
                 "amc_ftp_list",
                 "amc_get_fc_parameters",
                 "amc_validate_current_step",
+                "amc_validate_step",
             ):
                 annotations = catalog[name].annotations
                 assert annotations is not None
@@ -758,6 +851,28 @@ def test_direct_edits_to_mirrored_telemetry_leave_the_whole_batch_unchanged(
     assert services.editor.get_vehicle_components() == original
 
 
+def test_project_overview_detects_single_bit_changes(services: AmcMcpOperations, project_files: LocalFilesystem) -> None:
+    """GIVEN a saved bitmask WHEN one bit differs THEN the project overview lists the parameter."""
+    saved = "08_example.param"
+    project_files.configuration_steps[saved] = {}
+    project_files.file_parameters[saved] = ParDict({"LOG_BITMASK": Par(145119)})
+    project_files.doc_dict["LOG_BITMASK"] = {"Bitmask": {0: "Example"}}
+    services.editor.fc_parameters["LOG_BITMASK"] = 145118
+
+    assert services.amc_get_project_overview()["steps"][1]["different_from_fc"] == ["LOG_BITMASK"]
+
+
+def test_provenance_keeps_literal_override_comments(services: AmcMcpOperations, project_files: LocalFilesystem) -> None:
+    """GIVEN a regular row WHEN its comment starts with the override marker THEN the comment remains intact."""
+    comment = "@manual_override ordinary note"
+    project_files.file_parameters[STEP]["EXAMPLE"] = Par(1, comment)
+
+    row = services.amc_get_parameter_provenance(["EXAMPLE"])["parameters"][0]["set_in_steps"][0]
+
+    assert not row["manual_override"]
+    assert row["change_reason"] == comment
+
+
 def test_validation_and_provenance_preserve_staged_values(services: AmcMcpOperations) -> None:
     services.amc_set_parameter_values(STEP, [ValueChange(name="EXAMPLE", value=2)])
     before = services.editor.current_step_parameters["EXAMPLE"].get_new_value()
@@ -903,8 +1018,9 @@ def test_log_parser_exit_reports_failure_and_unlocks_navigation(
     assert not window.log_analysis_running
 
 
+@pytest.mark.parametrize("interrupted", [False, True])
 def test_live_read_commits_text_entered_during_the_read_before_rebuilding_the_table(
-    services: AmcMcpOperations, tk_root: tk.Tk, monkeypatch: pytest.MonkeyPatch
+    services: AmcMcpOperations, tk_root: tk.Tk, monkeypatch: pytest.MonkeyPatch, interrupted: bool
 ) -> None:
     window = MagicMock()
     window.root = tk_root
@@ -944,7 +1060,16 @@ def test_live_read_commits_text_entered_during_the_read_before_rebuilding_the_ta
     bridge.bind(window)
     try:
         request = Request("amc_get_fc_parameters", {"names": ["EXAMPLE"], "source": "live"}, Future(), time.monotonic() + 10)
-        assert bridge._dispatch(window, request)["ok"]  # pylint: disable=protected-access
+        if interrupted:
+            request.arguments["names"].append("SECOND")
+            request.progress = lambda *_: request.cancelled.set()
+            with pytest.raises(McpRequestError) as error:
+                bridge._dispatch(window, request)  # pylint: disable=protected-access
+            assert error.value.result["code"] == "TIMEOUT"
+        else:
+            assert bridge._dispatch(window, request)["ok"]  # pylint: disable=protected-access
+        assert parameter.is_different_from_fc
+        window.repopulate_parameter_table_without_skipping.assert_called_once()
         assert parameter.change_reason == "Bench measurement"
         assert not entry.winfo_exists()
     finally:
@@ -1059,7 +1184,7 @@ def test_upload_requires_overwrite_to_replace_a_file_with_different_casing(servi
     controller.upload_file.assert_not_called()
 
 
-@pytest.mark.parametrize("dialog_number", [1, 2], ids=["change-connection", "disable-previous-port"])
+@pytest.mark.parametrize("dialog_number", [1, 2, 3], ids=["change-connection", "disable-previous-port", "rename"])
 def test_mcp_cannot_edit_during_gui_connection_confirmation(
     services: AmcMcpOperations, dialog_number: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1082,7 +1207,7 @@ def test_mcp_cannot_edit_during_gui_connection_confirmation(
     window.root.grab_current.return_value = None
     change = ConnectionChange("SERIAL1", "SERIAL2", True, (), (), PreviousSerialPort(Par(1), (), True))  # noqa: FBT003
     monkeypatch.setattr(services.editor, "preview_connection_change", lambda _components: change)
-    monkeypatch.setattr(services.editor, "update_vehicle_components", lambda _components: False)
+    monkeypatch.setattr(services.editor, "update_vehicle_components", lambda _components: True)
     name = "SERIAL1_PROTOCOL"
     services.editor.current_step_parameters[name] = ArduPilotParameter(name, Par(1), {}, fc_value=1)
     monkeypatch.setattr("ardupilot_methodic_configurator.frontend_tkinter_mcp_bridge.ttk.Button", MagicMock())
@@ -1110,14 +1235,27 @@ def test_mcp_cannot_edit_during_gui_connection_confirmation(
         return True
 
     window.ui.ask_yesno.side_effect = confirm
+    window._rebuild_step_and_report_new_messages.side_effect = confirm  # pylint: disable=protected-access
     try:
         ParameterEditorWindow.apply_component_changes(window, {})
     finally:
         bridge.unbind(window)
 
-    assert count == 2
+    assert count == 3
     assert not window.editor_workflow_active
     assert services.editor.current_step_parameters[name].get_new_value() == 1
+
+
+def test_same_step_navigation_leaves_save_prompt_for_next_step() -> None:
+    """GIVEN repeated navigation WHEN only the second request changes steps THEN only that request offers to save."""
+    navigation = StepNavigation()
+    save = MagicMock()
+    ask = MagicMock()
+    navigation.change(StepChange(STEP), save=save, ask_confirmation=ask, switch=None)
+    save.assert_not_called()
+
+    navigation.change(StepChange("08_other.param"), save=save, ask_confirmation=ask, switch=lambda step: (step.filename, True))
+    save.assert_called_once_with(ask)
 
 
 @pytest.mark.parametrize("cancel_during", ["save", "jump"])

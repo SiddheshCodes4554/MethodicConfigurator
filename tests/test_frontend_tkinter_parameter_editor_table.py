@@ -3539,6 +3539,21 @@ def test_add_dialog_confirms_only_above_the_bulk_add_limit(
         assert dialog.listbox.curselection() == tuple(range(count))
 
 
+@pytest.mark.parametrize("event", ["<Return>", "<Double-Button-1>"])
+def test_add_dialog_rejects_selection_after_step_change(add_parameter_dialog: _AddParameterDialog, event: str) -> None:
+    """GIVEN an open add dialog WHEN navigation changes the step THEN the old selection cannot modify the new step."""
+    dialog = add_parameter_dialog
+    dialog.listbox.selection_set(1)
+    dialog.table.parameter_editor.current_file = "08_other.param"
+
+    with patch("ardupilot_methodic_configurator.frontend_tkinter_parameter_editor_table.show_warning_popup") as warning:
+        dialog.send(dialog.listbox, event)
+
+    cast("MagicMock", dialog.table.parameter_editor.add_parameters_to_current_file).assert_not_called()
+    warning.assert_called_once()
+    assert not dialog.root.winfo_exists()
+
+
 def test_double_click_adds_only_the_first_selected_parameter(add_parameter_dialog: _AddParameterDialog) -> None:
     """
     Keep double-click addition limited to one parameter even with a multi-selection.

@@ -217,43 +217,57 @@ class FlightControllerParams:
         parameters: dict[str, float] = {}
 
         # Request all parameters
-        if self.master is None or (cancellation_requested is not None and cancellation_requested()):
+        master = self.master
+        if master is None or (cancellation_requested is not None and cancellation_requested()):
             return parameters, False
 
-        self.master.mav.param_request_list_send(self.master.target_system, self.master.target_component)
+        target = self._parameter_presence_target(master)
+        master.mav.param_request_list_send(*target)
 
+        expected_count = None
+        indices: dict[int, str] = {}
         progress_deadline = time_monotonic() + response_timeout
         try:
             # Loop to receive all parameters
-            while True:
-                remaining = progress_deadline - time_monotonic()
-                if remaining <= 0 or (cancellation_requested is not None and cancellation_requested()):
-                    return parameters, False
+            while (remaining := progress_deadline - time_monotonic()) > 0 and not (
+                cancellation_requested is not None and cancellation_requested()
+            ):
                 # Bound every receive by the deadline; poll recovery shutdown in short slices.
-                wait = min(0.1, remaining) if cancellation_requested is not None else remaining
-                m = self.master.recv_match(type="PARAM_VALUE", blocking=True, timeout=wait)
+                m = master.recv_match(
+                    type="PARAM_VALUE",
+                    blocking=True,
+                    timeout=min(0.1, remaining) if cancellation_requested is not None else remaining,
+                )
                 if cancellation_requested is not None and cancellation_requested():
-                    return parameters, False
+                    break
                 if m is None:
                     if cancellation_requested is not None:
                         continue
-                    return parameters, False
-                message = m.to_dict()
-                param_id = message["param_id"]
-                param_value = message["param_value"]
-                if param_id not in parameters:
-                    progress_deadline = time_monotonic() + response_timeout
-                parameters[param_id] = param_value
-                logging_debug(_("Received parameter: %s = %s"), param_id, param_value)
-                progress_reporter(len(parameters), m.param_count)
-                if m.param_count == len(parameters):
+                    break
+                if (m.get_srcSystem(), m.get_srcComponent()) != target or not 0 <= m.param_index < m.param_count:
+                    continue
+                if expected_count is None:
+                    expected_count = m.param_count
+                param_id = m.param_id.rstrip("\x00")
+                if m.param_count != expected_count or indices.get(m.param_index, param_id) != param_id:
+                    break
+                if m.param_index in indices:
+                    continue
+                if param_id in parameters:
+                    break
+                indices[m.param_index] = param_id
+                parameters[param_id] = m.param_value
+                progress_deadline = time_monotonic() + response_timeout
+                logging_debug(_("Received parameter: %s = %s"), param_id, m.param_value)
+                progress_reporter(len(parameters), expected_count)
+                if expected_count == len(parameters):
                     logging_debug(
-                        _("Fetched %d parameter values from the %s flight controller"), m.param_count, self.comport_device
+                        _("Fetched %d parameter values from the %s flight controller"), expected_count, self.comport_device
                     )
                     return parameters, True
         except Exception as error:  # pylint: disable=broad-except
             logging_error(_("Error: %s"), error)
-            return parameters, False
+        return parameters, False
 
     def _download_params_via_mavftp(
         self,

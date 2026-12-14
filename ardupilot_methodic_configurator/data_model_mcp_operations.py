@@ -56,6 +56,25 @@ class AmcMcpOperations(AmcMcpServices):
     allowed_dirs: list[str]
     log_cache: dict
 
+    def navigation_target(self, target: str, step: str | None, include_optional: bool) -> str:
+        ed = self.editor
+        files = ed.parameter_files()
+        if target == "step":
+            if step not in files or step is None:
+                raise McpRequestError(McpErrorCode.STEP_NOT_FOUND, "Unknown configuration step.")
+            return step
+        if include_optional:
+            index = files.index(ed.current_file) + (1 if target == "next" else -1)
+            destination = files[index] if 0 <= index < len(files) else None
+        else:
+            adjacent = ed.get_next_non_optional_file if target == "next" else ed.get_previous_non_optional_file
+            destination = adjacent(ed.current_file, self.gui_complexity)
+        if destination is None:
+            raise McpRequestError(
+                McpErrorCode.AT_LAST_STEP if target == "next" else McpErrorCode.STEP_NOT_FOUND, "There is no adjacent step."
+            )
+        return destination
+
     def amc_navigate(
         self,
         expected_step: str,

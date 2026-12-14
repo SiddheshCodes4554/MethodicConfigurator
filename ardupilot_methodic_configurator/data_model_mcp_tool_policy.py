@@ -71,6 +71,7 @@ TOOL_POLICIES: Mapping[str, ToolPolicy] = MappingProxyType(
         "amc_ftp_verify": _FILE_QUERY,
         "amc_get_current_step": _QUERY,
         "amc_get_fc_parameters": ToolPolicy(kind=ToolKind.CONTROLLER_PARAMETERS, timeout_seconds=600),
+        "amc_get_firmware_defaults": _QUERY,
         "amc_get_log_analysis_details": _QUERY,
         "amc_get_param_info": _QUERY,
         "amc_get_parameter_documentation": _QUERY,
@@ -90,6 +91,7 @@ TOOL_POLICIES: Mapping[str, ToolPolicy] = MappingProxyType(
         "amc_set_upload_flags": replace(_EDIT, optional_confirmation="flag_edit"),
         "amc_set_vehicle_component_values": replace(_EDIT, kind=ToolKind.COMPONENT_EDIT),
         "amc_validate_current_step": _QUERY,
+        "amc_validate_step": _QUERY,
     }
 )
 

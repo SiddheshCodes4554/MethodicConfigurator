@@ -49,7 +49,7 @@ class StepNavigation:
         ask_confirmation: AskConfirmationCallback,
         switch: Callable[[StepChange], tuple[str, bool]] | None,
     ) -> tuple[str, bool]:
-        """Offer to save, then switch if needed; the switch checks the guard at commit."""
+        """Offer to save only when switching steps; the switch checks the guard at commit."""
         guard = request.before_switch
 
         def confirm_save(title: str, message: str) -> bool:
@@ -58,7 +58,8 @@ class StepNavigation:
                 guard()
             return answer
 
-        save(confirm_save if guard is not None else ask_confirmation)
+        if switch is not None:
+            save(confirm_save if guard is not None else ask_confirmation)
         if guard is not None:
             guard()
         if switch is None:

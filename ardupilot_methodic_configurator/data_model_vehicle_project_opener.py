@@ -11,7 +11,6 @@ SPDX-FileCopyrightText: 2024-2026 Amilcar do Carmo Lucas <amilcar.lucas@iav.de>
 SPDX-License-Identifier: GPL-3.0-or-later
 """
 
-from json import load as json_load
 from pathlib import Path
 from typing import TYPE_CHECKING
 from xml.etree.ElementTree import ParseError
@@ -21,6 +20,7 @@ from ardupilot_methodic_configurator.backend_filesystem import LocalFilesystem, 
 from ardupilot_methodic_configurator.backend_filesystem_migration import migrate_vehicle_project_if_needed
 from ardupilot_methodic_configurator.backend_filesystem_vehicle_components import canonical_vehicle_type
 from ardupilot_methodic_configurator.data_model_flightcontroller_info import vehicle_type_for_project_validation
+from ardupilot_methodic_configurator.data_model_vehicle_components_base import normalize_legacy_component_fields
 
 if TYPE_CHECKING:
     from ardupilot_methodic_configurator.backend_flightcontroller import FlightController
@@ -93,7 +93,10 @@ class VehicleProjectOpener:
             vehicle_type = project_type or connected_type or fallback_type
             # Migration can restore missing steps and must precede parameter loading.
             migrate_vehicle_project_if_needed(
-                vehicle_dir, fallback_vehicle_type=vehicle_type, require_step_files=not has_step_files
+                vehicle_dir,
+                fallback_vehicle_type=vehicle_type,
+                require_step_files=not has_step_files,
+                prepare_components=None if has_step_files else self._prepare_step_restoration,
             )
             loaded = self.local_filesystem.load_vehicle_project(vehicle_dir, vehicle_type)
         except (OSError, ValueError, ParseError, SystemExit) as error:
@@ -117,17 +120,6 @@ class VehicleProjectOpener:
             raise VehicleProjectNotFoundError(_("Invalid Vehicle Directory Selected"), error_msg)
 
         has_step_files = self.local_filesystem.vehicle_configuration_files_exist(vehicle_dir)
-        if not has_step_files:
-            with (Path(vehicle_dir) / filename).open(encoding="utf-8-sig") as file:
-                components = json_load(file).get("Components")
-                if not isinstance(components, dict) or not any(
-                    isinstance(data, dict) and data for data in components.values()
-                ):
-                    message = _("Invalid vehicle_components.json: expected a JSON object containing '{key}'.")
-                    raise VehicleProjectNotFoundError(
-                        _("Invalid Vehicle Directory Selected"), message.format(key="Components")
-                    )
-
         if self.local_filesystem.is_read_only_template(vehicle_dir):
             raise VehicleProjectOpenError(
                 _("Invalid Vehicle Directory Selected"),
@@ -137,3 +129,14 @@ class VehicleProjectOpener:
                 ),
             )
         return has_step_files
+
+    def _prepare_step_restoration(self, data: dict) -> None:
+        """Validate the component document before migration restores missing steps."""
+        # Legacy files can omit the format version; migration fills it in.
+        format_version = data.setdefault("Format version", 0)
+        components = data.get("Components")
+        if format_version in (0, 1) and isinstance(components, dict):
+            normalize_legacy_component_fields(components)
+        valid, message = self.local_filesystem.validate_vehicle_components(data)
+        if not valid:
+            raise VehicleProjectNotFoundError(_("Invalid Vehicle Directory Selected"), message)

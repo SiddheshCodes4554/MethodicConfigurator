@@ -20,6 +20,7 @@ SPDX-License-Identifier: GPL-3.0-or-later
 import errno
 import logging
 import re
+from collections.abc import Callable
 from contextlib import suppress
 from json import dumps as json_dumps
 from json import load as json_load
@@ -1321,7 +1322,11 @@ def _leave_migration_pending_without_steps(vehicle_path: Path, provenance_path: 
 
 
 def migrate_vehicle_project_if_needed(  # pylint: disable=too-many-locals
-    vehicle_dir: str, *, fallback_vehicle_type: str = "", require_step_files: bool = False
+    vehicle_dir: str,
+    *,
+    fallback_vehicle_type: str = "",
+    require_step_files: bool = False,
+    prepare_components: Callable[[dict], None] | None = None,
 ) -> bool:
     """
     Migrate the vehicle project in *vehicle_dir* to the latest supported version.
@@ -1337,15 +1342,13 @@ def migrate_vehicle_project_if_needed(  # pylint: disable=too-many-locals
 
     ``fallback_vehicle_type`` supplies the layout for projects without a recorded type.
     When ``require_step_files`` is set, leave the final migration pending if no steps can be restored.
+    If supplied, ``prepare_components`` normalizes and validates the loaded document before any writes.
 
     Returns ``True`` if a migration was performed, ``False`` otherwise.
     """
-    if not vehicle_dir:
-        return False
-
     vehicle_path = Path(vehicle_dir)
     json_path = vehicle_path / _VEHICLE_COMPONENTS_JSON_FILENAME
-    if not json_path.exists():
+    if not vehicle_dir or not json_path.exists():
         return False
 
     try:
@@ -1357,6 +1360,9 @@ def migrate_vehicle_project_if_needed(  # pylint: disable=too-many-locals
 
     if not isinstance(data, dict):
         return False
+
+    if prepare_components is not None:
+        prepare_components(data)
 
     format_version: int = data.get("Format version", 0)
     if format_version < 0 or format_version >= VEHICLE_COMPONENTS_FORMAT_VERSION:

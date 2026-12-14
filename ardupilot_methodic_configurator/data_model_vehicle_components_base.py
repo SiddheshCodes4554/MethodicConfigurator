@@ -12,7 +12,7 @@ SPDX-License-Identifier: GPL-3.0-or-later
 from copy import deepcopy
 from logging import error as logging_error
 from logging import warning as logging_warning
-from math import isnan, nan
+from math import isfinite, isnan, nan
 from typing import TYPE_CHECKING, Any
 
 from ardupilot_methodic_configurator import _, __version__
@@ -31,6 +31,56 @@ if TYPE_CHECKING:
 ComponentPath = tuple[str, ...]
 ComponentData = dict[str, Any]
 ComponentValue = str | int | float
+
+_DEFAULT_BATTERY_CAPACITY_MAH = 0
+_LEGACY_NUMERIC_SPECIFICATIONS: dict[str, dict[str, type[int] | type[float]]] = {
+    "Battery": {
+        "Volt per cell max": float,
+        "Volt per cell low": float,
+        "Volt per cell crit": float,
+        "Number of cells": int,
+    },
+    "Motors": {"Poles": int},
+    "Propellers": {"Diameter_inches": float},
+}
+
+
+def _normalize_legacy_specifications(components: ComponentData) -> None:
+    """Upgrade specifications written by early templates."""
+    for name, fields in _LEGACY_NUMERIC_SPECIFICATIONS.items():
+        component = components.get(name)
+        specifications = component.get("Specifications") if isinstance(component, dict) else None
+        if not isinstance(specifications, dict):
+            continue
+        if name == "Battery":
+            specifications.setdefault("Capacity mAh", _DEFAULT_BATTERY_CAPACITY_MAH)
+        for field, numeric_type in fields.items():
+            value = specifications.get(field)
+            if not isinstance(value, str):
+                continue
+            try:
+                number = numeric_type(value)
+            except ValueError:
+                continue
+            if isinstance(number, int) or isfinite(number):
+                specifications[field] = number
+
+
+def normalize_legacy_component_fields(components: ComponentData) -> None:
+    """Normalize known legacy fields while leaving missing components for validation."""
+    if "GNSS receiver" in components:
+        components.setdefault("GNSS Receiver", components.pop("GNSS receiver"))
+
+    _normalize_legacy_specifications(components)
+
+    for component in components.values():
+        product = component.get("Product") if isinstance(component, dict) else None
+        if not isinstance(product, dict):
+            continue
+        for field in ("Manufacturer", "Model", "URL", "Version"):
+            value = product.get(field)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                product[field] = str(value)
 
 
 class ComponentDataModelBase:
@@ -257,7 +307,7 @@ class ComponentDataModelBase:
                 "Battery": {
                     "Specifications": {
                         "Chemistry": BATTERY_DEFAULT_CHEMISTRY,
-                        "Capacity mAh": 0,
+                        "Capacity mAh": _DEFAULT_BATTERY_CAPACITY_MAH,
                     }
                 },
                 "Frame": {
@@ -276,10 +326,7 @@ class ComponentDataModelBase:
             },
         }
 
-        # Handle legacy field renaming before merging
-        if "GNSS receiver" in self._data.get("Components", {}):
-            components = self._data.setdefault("Components", {})
-            components["GNSS Receiver"] = components.pop("GNSS receiver")
+        normalize_legacy_component_fields(self._data.get("Components", {}))
 
         # Handle legacy ESC connection path rename (old projects might use FC Connection)
         esc_component = self._data.get("Components", {}).get("ESC")
